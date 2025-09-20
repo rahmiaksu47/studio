@@ -11,10 +11,12 @@ import {
   Mail,
   Book,
   MapPin,
-  Lock,
   Palette,
-  Bell,
   Camera,
+  Loader2,
+  Globe,
+  Moon,
+  Sun,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Label } from '@/components/ui/label';
@@ -22,35 +24,25 @@ import { Switch } from '@/components/ui/switch';
 import { EditProfileForm } from '@/components/edit-profile-form';
 import { useToast } from '@/hooks/use-toast';
 import { ChangePasswordForm } from '@/components/change-password-form';
+import { useUserProfile } from '@/hooks/use-user-profile';
+import type { UserProfile } from '@/hooks/use-user-profile';
+import { useAuth } from '@/hooks/use-auth';
+import AuthGuard from '@/components/auth-guard';
+import { useTheme } from 'next-themes';
 
-export type UserProfile = {
-  fullName: string;
-  title: string;
-  email: string;
-  branch: string;
-  workplace: string;
-  avatarUrl: string;
-};
 
-const initialProfile: UserProfile = {
-  fullName: 'Ayşe Öğretmen',
-  title: 'Matematik Öğretmeni',
-  email: 'rahmi.aksu.47@gmail.com',
-  branch: 'Matematik',
-  workplace: 'Atatürk İlkokulu',
-  avatarUrl: 'https://placehold.co/96x96.png',
-};
-
-export default function AyarlarPage() {
+function AyarlarPageContent() {
   const { toast } = useToast();
-  const [activeTheme, setActiveTheme] = React.useState('light');
-  const [profile, setProfile] = React.useState<UserProfile>(initialProfile);
+  const { theme, setTheme } = useTheme();
+  const { user } = useAuth();
+  const { profile, updateProfile, isLoading } = useUserProfile(user?.uid);
   const [isEditing, setIsEditing] = React.useState(false);
   const [isChangePasswordOpen, setIsChangePasswordOpen] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const handleProfileUpdate = (updatedProfile: UserProfile) => {
-    setProfile(updatedProfile);
+    if (!user?.uid) return;
+    updateProfile(updatedProfile);
     toast({
       title: 'Profil Güncellendi!',
       description: 'Bilgileriniz başarıyla kaydedildi.',
@@ -60,14 +52,46 @@ export default function AyarlarPage() {
   
   const handleAvatarChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setProfile(prev => ({ ...prev, avatarUrl: reader.result as string }));
-        setIsEditing(true); // Open the edit dialog after selecting a new photo
-      };
-      reader.readAsDataURL(file);
-    }
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (e) => {
+        const img = document.createElement('img');
+        img.onload = () => {
+            const canvas = document.createElement('canvas');
+            const MAX_WIDTH = 400;
+            const MAX_HEIGHT = 400;
+            let width = img.width;
+            let height = img.height;
+
+            if (width > height) {
+                if (width > MAX_WIDTH) {
+                    height *= MAX_WIDTH / width;
+                    width = MAX_WIDTH;
+                }
+            } else {
+                if (height > MAX_HEIGHT) {
+                    width *= MAX_HEIGHT / height;
+                    height = MAX_HEIGHT;
+                }
+            }
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            ctx?.drawImage(img, 0, 0, width, height);
+            const dataUrl = canvas.toDataURL(file.type);
+            
+            if(profile && user?.uid){
+                updateProfile({ ...profile, avatarUrl: dataUrl });
+                toast({
+                    title: "Profil Resmi Güncellendi!",
+                    description: "Yeni resminiz başarıyla kaydedildi.",
+                })
+            }
+        };
+        img.src = e.target?.result as string;
+    };
+    reader.readAsDataURL(file);
   };
   
   const handlePasswordChange = () => {
@@ -78,9 +102,19 @@ export default function AyarlarPage() {
     setIsChangePasswordOpen(false);
   }
 
+  if (isLoading || !profile) {
+    return (
+        <AppLayout>
+            <main className="flex-1 space-y-4 p-8 pt-6 flex justify-center items-center">
+                <Loader2 className="h-8 w-8 animate-spin" />
+            </main>
+        </AppLayout>
+    )
+  }
+
   return (
     <AppLayout>
-      <main className="flex-1 space-y-4 p-8 pt-6">
+      <main className="flex-1 space-y-4 p-4 md:p-8 pt-6">
         <div className="flex items-center justify-between space-y-2">
           <h2 className="text-3xl font-bold tracking-tight">Ayarlar</h2>
         </div>
@@ -153,6 +187,10 @@ export default function AyarlarPage() {
                       <span className="flex items-center gap-2 text-muted-foreground"><MapPin className="h-4 w-4"/> Görev Yeri</span>
                       <span className="font-medium">{profile.workplace}</span>
                     </li>
+                     <li className="flex items-center justify-between">
+                      <span className="flex items-center gap-2 text-muted-foreground"><Globe className="h-4 w-4"/> Memleket</span>
+                      <span className="font-medium">{profile.hometown}</span>
+                    </li>
                   </ul>
                 </CardContent>
               </Card>
@@ -166,32 +204,28 @@ export default function AyarlarPage() {
                   <p className="text-sm font-medium mb-4">Tema Seçimi</p>
                   <div className="grid grid-cols-2 gap-4">
                     <div
-                      onClick={() => setActiveTheme('light')}
+                      onClick={() => setTheme('light')}
                       className={cn(
-                        'p-4 rounded-lg border-2 cursor-pointer',
-                        activeTheme === 'light'
+                        'p-4 rounded-lg border-2 cursor-pointer flex flex-col items-center justify-center gap-2',
+                        theme === 'light'
                           ? 'border-primary'
                           : 'border-border'
                       )}
                     >
+                      <Sun className="h-8 w-8" />
                       <h3 className="font-semibold">Açık Tema</h3>
-                      <p className="text-xs text-muted-foreground">
-                        Gündüz kullanımı için aydınlık ve ferah arayüz.
-                      </p>
                     </div>
                     <div
-                      onClick={() => setActiveTheme('dark')}
+                      onClick={() => setTheme('dark')}
                       className={cn(
-                        'p-4 rounded-lg border-2 cursor-pointer',
-                        activeTheme === 'dark'
+                        'p-4 rounded-lg border-2 cursor-pointer flex flex-col items-center justify-center gap-2',
+                        theme === 'dark'
                           ? 'border-primary'
                           : 'border-border'
                       )}
                     >
+                      <Moon className="h-8 w-8" />
                       <h3 className="font-semibold">Koyu Tema</h3>
-                      <p className="text-xs text-muted-foreground">
-                        Göz yormayan, gece kullanımı için ideal arayüz.
-                      </p>
                     </div>
                   </div>
                 </CardContent>
@@ -217,12 +251,12 @@ export default function AyarlarPage() {
         </div>
       </main>
 
-      <EditProfileForm
+      {profile && <EditProfileForm
         isOpen={isEditing}
         onClose={() => setIsEditing(false)}
         user={profile}
         onUpdate={handleProfileUpdate}
-      />
+      />}
       
       <ChangePasswordForm
         isOpen={isChangePasswordOpen}
@@ -232,3 +266,11 @@ export default function AyarlarPage() {
     </AppLayout>
   );
 }
+
+export default function AyarlarPage() {
+    return (
+      <AuthGuard>
+        <AyarlarPageContent />
+      </AuthGuard>
+    );
+  }

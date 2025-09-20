@@ -9,6 +9,8 @@ import {
   List,
   Loader2,
   FileSearch,
+  ChevronDown,
+  AlertTriangle,
 } from 'lucide-react';
 import AppLayout from '@/components/app-layout';
 import { Button } from '@/components/ui/button';
@@ -37,52 +39,56 @@ import {
   ChartTooltipContent,
   ChartLegend,
   ChartLegendContent,
-  ChartConfig,
 } from '@/components/ui/chart';
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis, ResponsiveContainer } from 'recharts';
+import {
+    Collapsible,
+    CollapsibleContent,
+    CollapsibleTrigger,
+  } from "@/components/ui/collapsible"
+import { Line, LineChart, CartesianGrid, XAxis, YAxis, ResponsiveContainer, Tooltip as RechartsTooltip } from 'recharts';
 import { cn } from '@/lib/utils';
-import { format, startOfMonth } from 'date-fns';
+import { format, startOfMonth, isWithinInterval, eachDayOfInterval, parseISO } from 'date-fns';
 import { tr } from 'date-fns/locale';
 import type { DateRange } from 'react-day-picker';
 import jsPDF from 'jspdf';
 import 'jspdf-autotable';
 import { statusOptions, AttendanceStatus } from '@/lib/types';
-import type { Student, ClassInfo, DailyRecord } from '@/lib/types';
-import { useClassesAndStudents, useDailyRecords } from '@/hooks/use-daily-records';
+import type { Student, ClassInfo, DailyRecord, RecordEvent } from '@/lib/types';
+import { useClassesAndStudents } from '@/hooks/use-daily-records';
+import { db } from '@/lib/firebase';
+import { collection, query, where, getDocs } from 'firebase/firestore';
+import { useAuth } from '@/hooks/use-auth';
+import AuthGuard from '@/components/auth-guard';
 
 
 const statusToTurkish: Record<string, string> = {
-    '+': 'Artı',
-    'P': 'Yarım',
+    '+': 'Arti',
+    'Y': 'Yarim',
     '-': 'Eksi',
-    'Y': 'Yok',
-    'G': 'İzinli',
+    'D': 'Yok',
+    'G': 'Izinli',
+    'note': 'Not',
 };
 
-const chartConfig = {
-  views: {
-    label: 'Durumlar',
-  },
-  ...statusOptions.reduce((acc, option) => {
-    let color = 'hsl(var(--primary))'; // default
-    if (option.value === '+') color = 'hsl(142 71% 45%)';
-    if (option.value === 'P') color = 'hsl(142 60% 65%)';
-    if (option.value === '-') color = 'hsl(0 72% 51%)';
-    if (option.value === 'Y') color = 'hsl(48 96% 53%)';
-    if (option.value === 'G') color = 'hsl(221 83% 53%)';
-
-    acc[option.value] = {
-      label: option.label,
-      color: color,
+type ChartConfig = {
+    [key: string]: {
+      label: string;
+      color: string;
+      icon?: React.ComponentType;
     };
-    return acc;
-  }, {} as any)
+  };
+  
+const chartConfig = {
+  puan: {
+    label: 'Performans Puani',
+    color: 'hsl(var(--primary))',
+  },
 } satisfies ChartConfig;
 
 
-export default function RaporlarPage() {
-  const { classes, isLoading: isClassesLoading } = useClassesAndStudents();
-  const { records, isLoading: isRecordsLoading } = useDailyRecords();
+function RaporlarPageContent() {
+  const { user } = useAuth();
+  const { classes, isLoading: isClassesLoading } = useClassesAndStudents(user?.uid);
   
   const [students, setStudents] = React.useState<Student[]>([]);
   const [filteredData, setFilteredData] = React.useState<DailyRecord[]>([]);
@@ -95,6 +101,15 @@ export default function RaporlarPage() {
       to: new Date(),
   });
   const [isGenerating, setIsGenerating] = React.useState(false);
+
+  const normalizeTurkishChars = (str: string) => {
+    if (!str) return '';
+    const map: { [key: string]: string } = {
+        'ı': 'i', 'İ': 'I', 'ğ': 'g', 'Ğ': 'G', 'ü': 'u', 'Ü': 'U',
+        'ş': 's', 'Ş': 'S', 'ö': 'o', 'Ö': 'O', 'ç': 'c', 'Ç': 'C'
+    };
+    return str.replace(/[ıİğĞüÜşŞöÖçÇ]/g, (char) => map[char]);
+  };
   
   // Set initial class
   React.useEffect(() => {
@@ -104,68 +119,93 @@ export default function RaporlarPage() {
   }, [classes, selectedClassId]);
 
   React.useEffect(() => {
-    if (!selectedClassId) return;
+    if (!selectedClassId) {
+        setStudents([]);
+        return;
+    };
     const currentClass = classes.find(c => c.id === selectedClassId);
     const sortedStudents = currentClass?.students.sort((a,b) => a.studentNumber - b.studentNumber) || [];
     setStudents(sortedStudents);
     setSelectedStudentId(null);
+    setFilteredData([]);
   }, [selectedClassId, classes]);
 
-  const handleGenerateReport = React.useCallback(() => {
-    if (!selectedClassId || !dateRange?.from) return;
+  const handleGenerateReport = React.useCallback(async () => {
+    if (!user?.uid || !selectedClassId || !dateRange?.from || !dateRange?.to) return;
     
     setIsGenerating(true);
+    setFilteredData([]);
+
     try {
-        const startDate = dateRange.from;
-        const endDate = dateRange.to || dateRange.from;
+        const q = query(collection(db, `users/${user.uid}/classes/${selectedClassId}/records`));
+        const querySnapshot = await getDocs(q);
+        const allRecords = querySnapshot.docs.map(doc => ({id: doc.id, ...doc.data()}) as DailyRecord);
         
-        const filteredRecords = records.filter(record => {
-            const recordDate = new Date(record.date);
-            return (
-                record.classId === selectedClassId &&
-                recordDate >= startDate &&
-                recordDate <= endDate
-            );
+        const recordsInRange = allRecords.filter(record => {
+            const recordDate = parseISO(record.date);
+            return isWithinInterval(recordDate, { start: dateRange.from!, end: dateRange.to! });
         });
 
-        setFilteredData(filteredRecords);
+        setFilteredData(recordsInRange);
+
     } catch (error) {
         console.error("Error generating report:", error);
     } finally {
         setIsGenerating(false);
     }
-  }, [selectedClassId, dateRange, records]);
+  }, [selectedClassId, dateRange, user?.uid]);
 
 
   const individualReportData = React.useMemo(() => {
-      if (selectedReportType !== 'bireysel' || !selectedStudentId) return null;
-      
-      const studentRecords = filteredData.filter(r => r.studentId === selectedStudentId);
+    if (selectedReportType !== 'bireysel' || !selectedStudentId || !dateRange?.from) return null;
 
-      const summary = statusOptions.reduce((acc, option) => {
-          acc[option.value] = { count: 0, label: option.label, icon: option.icon };
-          return acc;
-      }, {} as any);
+    const studentRecords = filteredData.filter(r => r.studentId === selectedStudentId);
 
-      const dateMap: { [key: string]: { date: string, [key: string]: number | string } } = {};
+    const summary = statusOptions.reduce((acc, option) => {
+        acc[option.value] = { count: 0, label: option.label, icon: option.icon };
+        return acc;
+    }, {} as any);
+    
+    const eventsByDate: { [date: string]: { statuses: RecordEvent[], note: string } } = {};
+    const scoresByDate: { [date: string]: number } = {};
+    const scoreValues: { [key in AttendanceStatus]: number } = {
+        '+': 10, 'Y': -5, '-': -10, 'D': 0, 'G': 0,
+    };
+    
+    studentRecords.forEach(record => {
+        if (!eventsByDate[record.date]) {
+            eventsByDate[record.date] = { statuses: [], note: '' };
+        }
+        record.events.forEach(event => {
+            if (event.type === 'status') {
+                const status = event.value as AttendanceStatus;
+                if (summary[status]) {
+                    summary[status].count += 1;
+                }
+                const score = scoresByDate[record.date] || 0;
+                scoresByDate[record.date] = score + scoreValues[status];
+                eventsByDate[record.date].statuses.push(event);
 
-      studentRecords.forEach(record => {
-          if (record.status && summary[record.status]) {
-              summary[record.status].count += 1;
-          }
+            } else if (event.type === 'note') {
+                eventsByDate[record.date].note = String(event.value);
+            }
+        });
+    });
 
-          const formattedDate = format(new Date(record.date), 'dd/MM');
-          if (!dateMap[formattedDate]) {
-            dateMap[formattedDate] = { date: formattedDate };
-            statusOptions.forEach(opt => dateMap[formattedDate][opt.value] = 0);
-          }
-          if (record.status) {
-            (dateMap[formattedDate][record.status] as number) += 1;
-          }
-      });
-      
-      return { summary, records: studentRecords, chartData: Object.values(dateMap) };
-  }, [filteredData, selectedReportType, selectedStudentId]);
+    const intervalDays = eachDayOfInterval({ start: dateRange.from, end: dateRange.to || dateRange.from });
+    let cumulativeScore = 0;
+    const chartData = intervalDays.map(day => {
+        const dateStr = format(day, 'yyyy-MM-dd');
+        cumulativeScore += scoresByDate[dateStr] || 0;
+        return {
+            date: format(day, 'dd/MM'),
+            puan: cumulativeScore,
+        };
+    });
+
+    return { summary, eventsByDate, chartData };
+  }, [filteredData, selectedReportType, selectedStudentId, dateRange]);
+
 
   const classReportData = React.useMemo(() => {
     if (selectedReportType !== 'sinif') return null;
@@ -173,21 +213,28 @@ export default function RaporlarPage() {
     const studentSummaries = students.map(student => {
       const studentRecords = filteredData.filter(r => r.studentId === student.id);
       const summary: Record<AttendanceStatus, number> = {
-        '+': 0, 'P': 0, '-': 0, 'Y': 0, 'G': 0
+        '+': 0, 'Y': 0, '-': 0, 'D': 0, 'G': 0
       };
+      const notes: {date: string, content: string}[] = [];
       
       studentRecords.forEach(record => {
-        if(record.status) {
-          summary[record.status]++;
-        }
+        record.events.forEach(event => {
+            if (event.type === 'status' && summary[event.value as AttendanceStatus] !== undefined) {
+                summary[event.value as AttendanceStatus]++;
+            }
+            if (event.type === 'note' && typeof event.value === 'string' && event.value.trim() !== '') {
+                notes.push({ date: record.date, content: event.value });
+            }
+        });
       });
       
-      const totalScore = summary['+'] * 10 + summary['-'] * -10 + summary['P'] * -5;
+      const totalScore = summary['+'] * 10 + summary['Y'] * -5 + summary['-'] * -10;
       
       return {
         ...student,
         summary,
-        totalScore
+        totalScore,
+        notes,
       };
     }).sort((a, b) => a.studentNumber - b.studentNumber);
     
@@ -197,21 +244,28 @@ export default function RaporlarPage() {
 
   const handleDownloadPdf = () => {
     const doc = new jsPDF();
+    doc.setFont('PT Sans', 'normal');
+    
     const selectedClass = classes.find(c => c.id === selectedClassId);
     const dateTitle = dateRange?.from ? `${format(dateRange.from, "d MMMM yyyy", { locale: tr })} - ${dateRange.to ? format(dateRange.to, "d MMMM yyyy", { locale: tr }) : ''}` : '';
     
     const pageHeader = (data: any) => {
+        if (data.pageNumber > 1) {
+            return;
+        }
+        doc.setFont('PT Sans', 'normal');
         doc.setFontSize(18);
         doc.setTextColor(40);
         if (selectedReportType === 'sinif' && classReportData) {
-            doc.text(`Sınıf Raporu: ${selectedClass?.name}`, data.settings.margin.left, 22);
+            doc.text(normalizeTurkishChars(`Sinif Raporu: ${selectedClass?.name}`), data.settings.margin.left, 22);
         } else if (selectedReportType === 'bireysel' && individualReportData) {
             const selectedStudent = students.find(s => s.id === selectedStudentId);
-            doc.text(`Bireysel Rapor: ${selectedStudent?.firstName} ${selectedStudent?.lastName}`, data.settings.margin.left, 22);
+            doc.text(normalizeTurkishChars(`Bireysel Rapor: ${selectedStudent?.firstName} ${selectedStudent?.lastName}`), data.settings.margin.left, 22);
         }
     };
 
     const pageFooter = (data: any) => {
+        doc.setFont('PT Sans', 'normal');
         const pageCount = doc.getNumberOfPages();
         doc.setFontSize(8);
         doc.setTextColor(150);
@@ -220,25 +274,37 @@ export default function RaporlarPage() {
         doc.text(text, doc.internal.pageSize.width - data.settings.margin.right - textWidth, doc.internal.pageSize.height - 10);
     };
 
+    const tableStyles: any = {
+        font: "PT Sans",
+        fontStyle: 'normal',
+    };
+
     if (selectedReportType === 'sinif' && classReportData) {
-        const tableData = classReportData.studentSummaries.map(s => [
-            s.studentNumber,
-            `${s.firstName} ${s.lastName}`,
-            s.summary['+'],
-            s.summary['P'],
-            s.summary['-'],
-            s.summary['Y'],
-            s.summary['G'],
-            s.totalScore
-        ]);
+        const body = [];
+        for (const s of classReportData.studentSummaries) {
+            body.push([
+                s.studentNumber,
+                normalizeTurkishChars(`${s.firstName} ${s.lastName}`),
+                s.summary['+'],
+                s.summary['Y'],
+                s.summary['-'],
+                s.summary['D'],
+                s.summary['G'],
+                s.totalScore
+            ]);
+            if (s.notes.length > 0) {
+                const notesText = s.notes.map(n => `  - ${format(parseISO(n.date), 'dd/MM/yy', { locale: tr })}: ${normalizeTurkishChars(n.content)}`).join('\n');
+                body.push([{ content: normalizeTurkishChars(`Ogretmen Gorusleri:\n${notesText}`), colSpan: 8, styles: { font: "PT Sans", fontStyle: 'italic', textColor: 60, fontSize: 9 } }]);
+            }
+        }
 
         (doc as any).autoTable({
-            head: [['No', 'Adı Soyadı', '+', 'P', '-', 'Yok', 'İzinli', 'Toplam Puan']],
-            body: tableData,
+            head: [[normalizeTurkishChars('No'), normalizeTurkishChars('Adi Soyadi'), '+', normalizeTurkishChars('Yarim'), '-', normalizeTurkishChars('Yok'), normalizeTurkishChars('Izinli'), normalizeTurkishChars('Toplam Puan')]],
+            body: body,
             startY: 30,
             theme: 'grid',
-            headStyles: { fillColor: [33, 150, 243], textColor: 255 },
-            styles: { font: 'liberationsans' },
+            headStyles: { fillColor: [33, 150, 243], textColor: 255, ...tableStyles },
+            styles: tableStyles,
             alternateRowStyles: { fillColor: [240, 244, 255] },
             didDrawPage: (data: any) => {
                 pageHeader(data);
@@ -246,51 +312,60 @@ export default function RaporlarPage() {
             }
         });
 
-        doc.save(`sinif_raporu_${selectedClass?.name}_${format(new Date(), 'yyyy-MM-dd')}.pdf`);
+        doc.save(normalizeTurkishChars(`sinif_raporu_${selectedClass?.name}_${format(new Date(), 'yyyy-MM-dd')}.pdf`));
     } else if (selectedReportType === 'bireysel' && individualReportData) {
         const selectedStudent = students.find(s => s.id === selectedStudentId);
         
+        doc.setFont('PT Sans', 'normal');
         doc.setFontSize(11);
         doc.setTextColor(100);
-        doc.text(`Sınıf: ${selectedClass?.name}`, 14, 32);
-        doc.text(`Rapor Tarih Aralığı: ${dateTitle}`, 14, 38);
+        doc.text(normalizeTurkishChars(`Sinif: ${selectedClass?.name}`), 14, 32);
+        doc.text(normalizeTurkishChars(`Rapor Tarih Araligi: ${dateTitle}`), 14, 38);
         
         const summaryText = Object.entries(individualReportData.summary)
-            .map(([key, value]: [string, any]) => `${value.label}: ${value.count}`)
+            .map(([key, value]: [string, any]) => `${normalizeTurkishChars(value.label)}: ${value.count}`)
             .join(' | ');
         
         doc.setFontSize(12);
         doc.setTextColor(40);
-        doc.text('Genel Durum Özeti', 14, 50);
+        doc.text(normalizeTurkishChars('Genel Durum Ozeti'), 14, 50);
+        doc.setFont('PT Sans', 'normal');
         doc.setFontSize(10);
         doc.text(summaryText, 14, 56);
+        
+        const allEvents = Object.entries(individualReportData.eventsByDate).sort((a,b) => new Date(b[0]).getTime() - new Date(a[0]).getTime());
 
-        if (individualReportData.records.length > 0) {
+        if (allEvents.length > 0) {
             (doc as any).autoTable({
                 startY: 65,
-                head: [['Tarih', 'Durum', 'Açıklama']],
-                body: individualReportData.records.sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime()).map(r => [
-                    format(new Date(r.date), 'd MMM yyyy, cccc', { locale: tr }),
-                    statusToTurkish[r.status!] || 'Belirtilmemiş',
-                    r.description || '-'
-                ]),
+                head: [[normalizeTurkishChars('Tarih'), normalizeTurkishChars('Durum'), normalizeTurkishChars('Gorus')]],
+                body: allEvents.map(([date, data]) => {
+                    const statusText = data.statuses.map(s => statusOptions.find(o => o.value === s.value)?.label || '').join(', ');
+
+                    return [
+                        normalizeTurkishChars(format(parseISO(date), 'd MMMM yyyy, cccc', { locale: tr })),
+                        normalizeTurkishChars(statusText),
+                        normalizeTurkishChars(data.note)
+                    ];
+                }),
                 theme: 'striped',
-                headStyles: { fillColor: [33, 150, 243], textColor: 255 },
-                styles: { font: 'liberationsans' },
+                headStyles: { fillColor: [33, 150, 243], textColor: 255, ...tableStyles },
+                styles: tableStyles,
                 didDrawPage: (data: any) => {
                     pageHeader(data);
                     pageFooter(data);
                 }
             });
         } else {
-            pageHeader({ settings: { margin: { left: 14 } } });
-            pageFooter({ pageNumber: 1, settings: { margin: { right: 14 } } });
+             pageHeader({ settings: { margin: { left: 14 } } });
+             pageFooter({ pageNumber: 1, settings: { margin: { right: 14 } } });
         }
-        doc.save(`bireysel_rapor_${selectedStudent?.firstName}_${selectedStudent?.lastName}_${format(new Date(), 'yyyy-MM-dd')}.pdf`);
+        
+        doc.save(normalizeTurkishChars(`bireysel_rapor_${selectedStudent?.firstName}_${selectedStudent?.lastName}_${format(new Date(), 'yyyy-MM-dd')}.pdf`));
     }
   };
 
-  const isLoading = isClassesLoading || isRecordsLoading;
+  const isLoading = isClassesLoading || isGenerating;
   
   const renderReportContent = () => {
     if (isLoading) {
@@ -302,20 +377,34 @@ export default function RaporlarPage() {
     }
     
     if (filteredData.length === 0) {
-        return <div className="text-center py-10 text-muted-foreground">Rapor oluşturmak için yukarıdaki filtreleri kullanın ve "Raporu Oluştur" düğmesine tıklayın.</div>
+        return (
+            <div className="text-center py-10 px-4 text-muted-foreground">
+                <FileSearch className="mx-auto h-12 w-12" />
+                <h3 className="mt-4 text-lg font-semibold">Rapor Bekleniyor</h3>
+                <p className="mt-2 text-sm">Rapor oluşturmak için yukarıdaki filtreleri kullanın ve "Raporu Oluştur" düğmesine tıklayın.</p>
+            </div>
+        )
     }
 
     if (selectedReportType === 'bireysel' && !individualReportData) {
-        return <div className="text-center py-10 text-muted-foreground">Raporu görüntülemek için lütfen bir öğrenci seçin.</div>
+        return (
+            <div className="text-center py-10 px-4 text-muted-foreground">
+                <Users className="mx-auto h-12 w-12" />
+                <h3 className="mt-4 text-lg font-semibold">Öğrenci Seçin</h3>
+                <p className="mt-2 text-sm">Bireysel raporu görüntülemek için lütfen bir öğrenci seçin.</p>
+            </div>
+        )
     }
     
     if(selectedReportType === 'bireysel' && individualReportData){
-      const { summary, records, chartData } = individualReportData;
+      const { summary, eventsByDate, chartData } = individualReportData;
+      const selectedStudent = students.find(s => s.id === selectedStudentId);
+
       return (
         <Card>
-            <CardHeader className='flex-row items-center justify-between'>
+            <CardHeader className='flex-col md:flex-row items-start md:items-center justify-between gap-4'>
                 <div>
-                    <CardTitle>Bireysel Rapor: {students.find(s => s.id === selectedStudentId)?.firstName} {students.find(s => s.id === selectedStudentId)?.lastName}</CardTitle>
+                    <CardTitle>Bireysel Rapor: {selectedStudent?.firstName} {selectedStudent?.lastName}</CardTitle>
                     <CardDescription>Aşağıda öğrencinin seçilen tarih aralığındaki performansını görebilirsiniz.</CardDescription>
                 </div>
                  <Button variant="outline" onClick={handleDownloadPdf}>
@@ -324,35 +413,40 @@ export default function RaporlarPage() {
                 </Button>
             </CardHeader>
             <CardContent className="space-y-6">
-                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 text-center">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4 text-center">
                     {Object.entries(summary).map(([key, value]: [string, any]) => (
-                        <Card key={key} className="p-4">
+                        <div key={key} className="border rounded-md p-4">
                             <div className="flex justify-center items-center mb-2">
                                 {value.icon && <value.icon className={cn("h-6 w-6", statusOptions.find(o => o.value === key)?.color)} />}
                             </div>
                             <p className="text-2xl font-bold">{value.count}</p>
                             <p className="text-sm text-muted-foreground">{value.label}</p>
-                        </Card>
+                        </div>
                     ))}
                 </div>
                 
                 <Card>
                     <CardHeader>
-                        <CardTitle>İstatistik Grafiği</CardTitle>
+                        <CardTitle>Performans Grafiği</CardTitle>
+                         <CardDescription>Öğrencinin seçilen tarih aralığındaki kümülatif performans puanı trendi.</CardDescription>
                     </CardHeader>
                     <CardContent>
                         <ChartContainer config={chartConfig} className="min-h-[250px] w-full">
                             <ResponsiveContainer width="100%" height={300}>
-                                <BarChart data={chartData} margin={{ top: 20, right: 20, bottom: 5, left: 0 }}>
-                                    <CartesianGrid vertical={false} />
+                                <LineChart data={chartData} margin={{ top: 20, right: 20, bottom: 5, left: 0 }}>
+                                    <CartesianGrid strokeDasharray="3 3" />
                                     <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} />
-                                    <YAxis />
-                                    <ChartTooltip content={<ChartTooltipContent />} />
-                                    <ChartLegend />
-                                    {statusOptions.map(opt => (
-                                        <Bar key={opt.value} dataKey={opt.value} fill={`var(--color-${opt.value})`} stackId="a" radius={[4, 4, 0, 0]} name={opt.label} />
-                                    ))}
-                                </BarChart>
+                                    <YAxis domain={['auto', 'auto']} allowDecimals={false} />
+                                    <RechartsTooltip 
+                                        contentStyle={{
+                                            backgroundColor: 'hsl(var(--background))',
+                                            borderColor: 'hsl(var(--border))'
+                                        }}
+                                        labelStyle={{ color: 'hsl(var(--foreground))' }}
+                                    />
+                                    <ChartLegend content={<ChartLegendContent />} />
+                                    <Line type="monotone" dataKey="puan" stroke="var(--color-puan)" strokeWidth={2} dot={false} />
+                                </LineChart>
                             </ResponsiveContainer>
                         </ChartContainer>
                     </CardContent>
@@ -360,33 +454,56 @@ export default function RaporlarPage() {
 
                 <Card>
                     <CardHeader>
-                        <CardTitle>Günlük Notlar</CardTitle>
-                        <CardDescription>Seçilen tarih aralığındaki gözlemler.</CardDescription>
+                        <CardTitle>Olay Geçmişi</CardTitle>
+                        <CardDescription>Seçilen tarih aralığındaki tüm değerlendirmeler ve notlar.</CardDescription>
                     </CardHeader>
                     <CardContent>
-                    <div className="space-y-4 max-h-96 overflow-y-auto">
-                            {records.length > 0 ? records.sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime()).map(record => (
-                                <div key={record.id} className="flex items-start gap-4">
-                                    <div className="font-semibold text-center w-20">
-                                        <p>{format(new Date(record.date), 'dd MMMM', { locale: tr })}</p>
-                                        <p className="text-xs text-muted-foreground">{format(new Date(record.date), 'cccc', { locale: tr })}</p>
-                                    </div>
-                                    <div className="border-l pl-4 flex-1">
-                                        <p className="font-medium flex items-center gap-2">
-                                        {record.status && statusOptions.find(o=>o.value === record.status)?.icon &&
-                                                React.createElement(statusOptions.find(o=>o.value === record.status)!.icon!, {
-                                                    className: cn("h-5 w-5", statusOptions.find(o => o.value === record.status)?.color)
-                                                })
-                                        }
-                                            <span>{statusToTurkish[record.status!] || 'Belirtilmemiş'}</span>
-                                        </p>
-                                        <p className="text-sm text-muted-foreground">{record.description || "Ek bir not girilmemiş."}</p>
-                                    </div>
-                                </div>
-                            )) : <p>Bu tarih aralığında not bulunmuyor.</p>}
-                    </div>
+                        <Table>
+                            <TableHeader>
+                                <TableRow>
+                                    <TableHead className='w-1/4'>Tarih</TableHead>
+                                    <TableHead className='w-1/4'>Değerlendirme</TableHead>
+                                    <TableHead>Öğretmen Görüşü</TableHead>
+                                </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                                {Object.keys(eventsByDate).length > 0 ? (
+                                    Object.entries(eventsByDate)
+                                    .sort((a,b) => parseISO(b[0]).getTime() - parseISO(a[0]).getTime())
+                                    .map(([date, data]) => (
+                                    <TableRow key={date}>
+                                        <TableCell className="font-medium align-top">
+                                            {format(parseISO(date), 'd MMMM yyyy, EEEE', { locale: tr })}
+                                        </TableCell>
+                                        <TableCell>
+                                            <div className="flex flex-wrap gap-2">
+                                                {data.statuses.map(statusEvent => {
+                                                    const option = statusOptions.find(o => o.value === statusEvent.value);
+                                                    if (!option) return null;
+                                                    return (
+                                                        <span key={statusEvent.id} className="inline-flex items-center gap-1.5 p-1 rounded-md" style={{ backgroundColor: option.bgColor }}>
+                                                            {React.createElement(option.icon!, { className: cn("h-4 w-4", option.color)})}
+                                                        </span>
+                                                    )
+                                                })}
+                                            </div>
+                                        </TableCell>
+                                        <TableCell className="text-sm text-muted-foreground">
+                                            {data.note}
+                                        </TableCell>
+                                    </TableRow>
+                                ))) : (
+                                    <TableRow>
+                                        <TableCell colSpan={3} className="text-center text-muted-foreground h-24">
+                                            Bu tarih aralığında kayıt bulunmuyor.
+                                        </TableCell>
+                                    </TableRow>
+                                )}
+                            </TableBody>
+                        </Table>
                     </CardContent>
                 </Card>
+
             </CardContent>
         </Card>
       )
@@ -395,7 +512,7 @@ export default function RaporlarPage() {
     if(selectedReportType === 'sinif' && classReportData){
         return (
             <Card>
-                <CardHeader className='flex-row items-center justify-between'>
+                <CardHeader className='flex-col md:flex-row items-start md:items-center justify-between gap-4'>
                     <div>
                         <CardTitle>Sınıf Geneli Performans Raporu</CardTitle>
                         <CardDescription>
@@ -408,30 +525,63 @@ export default function RaporlarPage() {
                     </Button>
                 </CardHeader>
                 <CardContent>
-                    <Table>
-                        <TableHeader>
+                    <div className="overflow-x-auto no-scrollbar">
+                        <Table className='min-w-[800px]'>
+                            <TableHeader>
                             <TableRow>
-                                <TableHead className="w-[80px]">No</TableHead>
+                                <TableHead className="w-[50px]">No</TableHead>
                                 <TableHead>Adı Soyadı</TableHead>
                                 {statusOptions.map(opt => (
                                     <TableHead key={opt.value} className="text-center">{opt.label}</TableHead>
                                 ))}
-                                <TableHead className="text-right">Toplam Puan</TableHead>
+                                <TableHead className="text-right w-[120px]">Toplam Puan</TableHead>
+                                <TableHead className="w-[50px] text-center">Notlar</TableHead>
                             </TableRow>
-                        </TableHeader>
-                        <TableBody>
+                            </TableHeader>
+                            <TableBody>
                             {classReportData.studentSummaries.map(student => (
-                                <TableRow key={student.id}>
-                                    <TableCell className="font-medium">{student.studentNumber}</TableCell>
-                                    <TableCell>{student.firstName} {student.lastName}</TableCell>
-                                    {statusOptions.map(opt => (
-                                        <TableCell key={opt.value} className="text-center">{student.summary[opt.value]}</TableCell>
-                                    ))}
-                                    <TableCell className="text-right font-bold">{student.totalScore}</TableCell>
-                                </TableRow>
+                                <Collapsible asChild key={student.id}>
+                                    <React.Fragment>
+                                        <TableRow>
+                                            <TableCell className="font-medium">{student.studentNumber}</TableCell>
+                                            <TableCell>{student.firstName} {student.lastName}</TableCell>
+                                            {statusOptions.map(opt => (
+                                                <TableCell key={opt.value} className="text-center">{student.summary[opt.value as AttendanceStatus]}</TableCell>
+                                            ))}
+                                            <TableCell className="text-right font-bold">{student.totalScore}</TableCell>
+                                            <TableCell className="text-center">
+                                                {student.notes.length > 0 ? (
+                                                    <CollapsibleTrigger asChild>
+                                                        <Button variant="ghost" size="sm">
+                                                            <ChevronDown className="h-4 w-4" />
+                                                            <span className='ml-1'>{student.notes.length}</span>
+                                                        </Button>
+                                                    </CollapsibleTrigger>
+                                                ) : null}
+                                            </TableCell>
+                                        </TableRow>
+                                        <CollapsibleContent asChild>
+                                            <TableRow>
+                                                <TableCell colSpan={9}>
+                                                    <div className='p-4 bg-muted/50 rounded-md'>
+                                                        <h4 className='font-semibold mb-2'>Öğretmen Görüşleri</h4>
+                                                        <ul className='space-y-2 list-disc list-inside text-sm'>
+                                                        {student.notes.map((note, idx) => (
+                                                            <li key={idx}>
+                                                                <span className='font-semibold'>{format(parseISO(note.date), 'dd MMM yyyy', {locale: tr})}:</span> {note.content}
+                                                            </li>
+                                                        ))}
+                                                        </ul>
+                                                    </div>
+                                                </TableCell>
+                                            </TableRow>
+                                        </CollapsibleContent>
+                                    </React.Fragment>
+                                </Collapsible>
                             ))}
-                        </TableBody>
-                    </Table>
+                            </TableBody>
+                        </Table>
+                    </div>
                 </CardContent>
             </Card>
         )
@@ -442,7 +592,7 @@ export default function RaporlarPage() {
   
   return (
     <AppLayout>
-      <main className="flex-1 space-y-4 p-8 pt-6">
+      <main className="flex-1 space-y-4 p-4 md:p-8 pt-6">
         <div className="flex items-center justify-between space-y-2">
           <h2 className="text-3xl font-bold tracking-tight">Raporlar</h2>
         </div>
@@ -453,7 +603,7 @@ export default function RaporlarPage() {
             <CardDescription>Rapor oluşturmak için aşağıdaki kriterleri seçin.</CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end flex-wrap">
               <div className="space-y-1">
                 <Label htmlFor="class-select">Sınıf</Label>
                 <Select value={selectedClassId} onValueChange={setSelectedClassId}>
@@ -541,10 +691,18 @@ export default function RaporlarPage() {
           </CardFooter>
         </Card>
         
-        <div className="mt-6">
+        <div className="mt-6 max-w-full lg:max-w-4xl mx-auto">
             {renderReportContent()}
         </div>
       </main>
     </AppLayout>
   );
 }
+
+export default function RaporlarPage() {
+    return (
+      <AuthGuard>
+        <RaporlarPageContent />
+      </AuthGuard>
+    );
+  }

@@ -2,7 +2,7 @@
 'use client';
 
 import * as React from 'react';
-import { Trash2, FileText, Plus, Loader2, Download, Sheet as ExcelIcon, File as WordIcon, X as CloseIcon } from 'lucide-react';
+import { Trash2, FileText, Plus, Loader2, Download, Sheet as ExcelIcon, File as WordIcon } from 'lucide-react';
 import AppLayout from '@/components/app-layout';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -20,72 +20,86 @@ import {
 import { useToast } from '@/hooks/use-toast';
 import { UploadPlanForm } from '@/components/upload-plan-form';
 import { Badge } from '@/components/ui/badge';
-import type { Plan } from '@/lib/types';
-import { format } from 'date-fns';
+import type { Plan, Lesson, Day, WeeklyScheduleItem, LessonPlanEntry } from '@/lib/types';
+import { format, getWeek } from 'date-fns';
+import { useAuth } from '@/hooks/use-auth';
+import AuthGuard from '@/components/auth-guard';
+import { useWeeklySchedule } from '@/hooks/use-weekly-schedule';
+import * as XLSX from 'xlsx';
+import { PlanViewer } from '@/components/plan-viewer';
+import { usePlans } from '@/hooks/use-plans';
 
-const PLANS_STORAGE_KEY = 'lesson-plans';
+const PLANS_STORAGE_KEY_PREFIX = 'lesson-plans_';
+const dayOrder: Day[] = ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi', 'Pazar'];
 
-export default function PlanlarimPage() {
+function PlanlarimPageContent() {
+  const { user } = useAuth();
   const { toast } = useToast();
-  const [plans, setPlans] = React.useState<Plan[]>([]);
-  const [isLoading, setIsLoading] = React.useState(true);
+  const { setSchedule } = useWeeklySchedule(user?.uid);
+  const { plans, isLoading, addPlan, deletePlan } = usePlans(user?.uid);
+  
   const [viewingPlan, setViewingPlan] = React.useState<Plan | null>(null);
-  const [pdfUrl, setPdfUrl] = React.useState<string | null>(null);
+  const [viewingPlanContent, setViewingPlanContent] = React.useState<LessonPlanEntry[] | null>(null);
+  const [viewingPlanTitle, setViewingPlanTitle] = React.useState<string>('');
 
-  React.useEffect(() => {
-    setIsLoading(true);
+
+  const processAndImportSchedule = async (file: File) => {
     try {
-        const savedPlans = localStorage.getItem(PLANS_STORAGE_KEY);
-        if (savedPlans) {
-            setPlans(JSON.parse(savedPlans));
+        const data = await file.arrayBuffer();
+        const workbook = XLSX.read(data);
+        const sheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[sheetName];
+        const json = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as string[][];
+
+        const newSchedule: WeeklyScheduleItem[] = dayOrder.map(day => ({ day, lessons: [] }));
+        
+        for(let i = 1; i < json.length; i++) {
+            const row = json[i];
+            if(!row) continue;
+            const [day, time, subject, className] = row;
+            
+            const targetDay = newSchedule.find(d => d.day === day);
+            if (targetDay && time && subject && className) {
+                targetDay.lessons.push({
+                    id: new Date().toISOString() + Math.random(),
+                    time,
+                    subject,
+                    class: className
+                });
+            }
         }
-    } catch (error) {
-        console.error("Failed to load plans from localStorage", error);
-        toast({
-            title: "Planlar Yüklenemedi",
-            description: "Planlarınız yüklenirken bir sorun oluştu.",
-            variant: "destructive"
-        });
-    } finally {
-        setIsLoading(false);
-    }
-  }, [toast]);
+        
+        await setSchedule(newSchedule);
 
-  React.useEffect(() => {
-    try {
-        localStorage.setItem(PLANS_STORAGE_KEY, JSON.stringify(plans));
-    } catch (error) {
-        console.error("Failed to save plans to localStorage", error);
         toast({
-            title: "Planlar Kaydedilemedi",
-            description: "Değişiklikleriniz kaydedilirken bir sorun oluştu.",
+            title: 'Program Aktarıldı!',
+            description: 'Ders programınız başarıyla takvime aktarıldı.',
+        });
+
+    } catch (error) {
+        console.error("Error processing schedule file:", error);
+        toast({
+            title: "Program Aktarılamadı",
+            description: "Excel dosyası işlenirken bir hata oluştu.",
             variant: "destructive"
         });
     }
-  }, [plans, toast]);
+  };
 
-
-  const handleAddPlan = (planData: Omit<Plan, 'id' | 'uploadDate'>) => {
-    const newPlan: Plan = {
+  const handleAddPlan = (planData: Omit<Plan, 'id' | 'uploadDate'>, importToSchedule: boolean, file?: File) => {
+    const newPlanData = {
       ...planData,
-      id: new Date().toISOString(),
-      uploadDate: format(new Date(), 'dd.MM.yyyy'),
+      uploadDate: new Date().toISOString(),
     };
-    setPlans(prevPlans => [newPlan, ...prevPlans]);
-    toast({
-      title: 'Plan Başarıyla Yüklendi!',
-      description: `"${newPlan.title}" adlı planınız eklendi.`,
-    });
+    addPlan(newPlanData);
+    
+    if (importToSchedule && file) {
+      processAndImportSchedule(file);
+    }
   };
 
   const handleDeletePlan = async (idToDelete: string) => {
-    const planToDelete = plans.find(p => p.id === idToDelete);
-    setPlans(prevPlans => prevPlans.filter(p => p.id !== idToDelete));
-    toast({
-      title: 'Plan Silindi',
-      description: `"${planToDelete?.title}" adlı planınız başarıyla silindi.`,
-      variant: 'destructive',
-    });
+    await deletePlan(idToDelete);
   };
   
   const getFileIcon = (fileType: string) => {
@@ -94,6 +108,13 @@ export default function PlanlarimPage() {
     if (fileType.includes('sheet') || fileType.includes('excel')) return <ExcelIcon className="h-10 w-10 text-green-500" />;
     return <FileText className="h-10 w-10 text-gray-500" />;
   };
+
+  const getFriendlyFileType = (fileType: string) => {
+    if (fileType.includes('pdf')) return 'PDF Belgesi';
+    if (fileType.includes('word')) return 'Word Belgesi';
+    if (fileType.includes('sheet') || fileType.includes('excel')) return 'Excel Dosyası';
+    return fileType;
+  }
 
   const downloadFile = (dataUrl: string, fileName: string) => {
     const link = document.createElement('a');
@@ -121,31 +142,57 @@ export default function PlanlarimPage() {
     }
   }
 
-  const viewFile = (plan: Plan) => {
+  const viewFile = async (plan: Plan) => {
+    setViewingPlan(plan);
+    setViewingPlanTitle(plan.title);
+    
+    const blob = dataURIToBlob(plan.fileDataUrl);
+    if (!blob) {
+        toast({ title: 'Hata', description: 'Dosya verisi okunamadı.', variant: 'destructive' });
+        return;
+    }
+
     if (plan.fileType.includes('pdf')) {
-      const blob = dataURIToBlob(plan.fileDataUrl);
-      if (blob) {
-        const url = URL.createObjectURL(blob);
-        setPdfUrl(url);
-        setViewingPlan(plan);
-      } else {
-        toast({
-          title: 'PDF Görüntülenemedi',
-          description: 'Dosya verisi bozuk veya desteklenmiyor.',
-          variant: 'destructive',
-        });
+      const url = URL.createObjectURL(blob);
+      const newWindow = window.open(url, '_blank');
+      if(!newWindow) {
+        toast({ title: 'Hata', description: 'Dosya yeni sekmede açılamadı. Lütfen pop-up engelleyicinizi kontrol edin.', variant: 'destructive' });
       }
+      // No need for onload revoke for _blank for better browser support
+    } else if (plan.fileType.includes('sheet') || plan.fileType.includes('excel')) {
+        try {
+            const data = await blob.arrayBuffer();
+            const workbook = XLSX.read(data);
+            const sheetName = workbook.SheetNames[0];
+            const worksheet = workbook.Sheets[sheetName];
+            const json = XLSX.utils.sheet_to_json<any>(worksheet, {
+                header: ['month', 'week', 'hours', 'unit', 'topic', 'objective', 'objectiveExplanation', 'methods', 'assessment', 'specialDays', 'extracurricular']
+            });
+            const startIndex = json.findIndex(row => row.week && (row.week.toString().includes('Hafta') || /\d/.test(row.week.toString())));
+            const planEntries = json.slice(startIndex >= 0 ? startIndex : 0).map((row, index) => ({
+                id: `${plan.id}-${index}`,
+                ...row
+            } as LessonPlanEntry));
+
+            setViewingPlanContent(planEntries);
+        } catch(e) {
+             console.error("Error parsing excel file: ", e);
+             toast({ title: 'Hata', description: 'Excel dosyası işlenirken bir hata oluştu.', variant: 'destructive' });
+             setViewingPlan(null);
+             setViewingPlanTitle('');
+        }
+
     } else {
       downloadFile(plan.fileDataUrl, plan.fileName);
+      setViewingPlan(null); 
+      setViewingPlanTitle('');
     }
   };
   
   const closeViewer = () => {
-    if (pdfUrl) {
-        URL.revokeObjectURL(pdfUrl);
-    }
     setViewingPlan(null);
-    setPdfUrl(null);
+    setViewingPlanContent(null);
+    setViewingPlanTitle('');
   }
 
   if (isLoading) {
@@ -160,7 +207,7 @@ export default function PlanlarimPage() {
 
   return (
     <AppLayout>
-      <main className="flex-1 space-y-4 p-8 pt-6 relative">
+      <main className="flex-1 space-y-4 p-4 md:p-8 pt-6 relative">
         <div className="flex items-center justify-between space-y-2">
           <h2 className="text-3xl font-bold tracking-tight">Planlarım</h2>
           <UploadPlanForm onAddPlan={handleAddPlan} />
@@ -178,78 +225,80 @@ export default function PlanlarimPage() {
             </div>
           </div>
         ) : (
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
             {plans.map((plan) => (
               <Card key={plan.id} className="flex flex-col">
-                <CardHeader className="flex flex-row items-center justify-between">
+                <CardHeader className="flex-row items-start justify-between p-4">
                     <div>
-                        <CardTitle className="text-lg">{plan.title}</CardTitle>
-                        <Badge variant={plan.type === 'annual' ? 'default' : 'secondary'}>
+                        <CardTitle className="text-base mb-1 leading-tight">{plan.title}</CardTitle>
+                        <Badge variant={plan.type === 'annual' ? 'default' : 'secondary'} className="mt-1">
                             {plan.type === 'annual' ? 'Yıllık Plan' : 'Haftalık Plan'}
                         </Badge>
                     </div>
                     {getFileIcon(plan.fileType)}
                 </CardHeader>
-                <CardContent className="flex-grow">
-                    <p className="text-sm text-muted-foreground">
-                        Yüklenme Tarihi: {plan.uploadDate}
+                <CardContent className="flex-grow p-4 pt-0 text-xs text-muted-foreground space-y-1">
+                    <p>
+                        Yüklenme: {format(new Date(plan.uploadDate), 'dd.MM.yyyy')}
                     </p>
-                    <p className="text-sm text-muted-foreground">
-                        Dosya Türü: {plan.fileType.split('/')[1] || plan.fileType}
+                    <p className="truncate">
+                        Dosya: {getFriendlyFileType(plan.fileType)}
                     </p>
                 </CardContent>
-                <CardFooter className="flex gap-2">
-                    <Button variant="outline" className="w-full" onClick={() => viewFile(plan)}>
-                        <FileText className="mr-2 h-4 w-4" /> Görüntüle
-                    </Button>
-                    <Button className="w-full" onClick={() => downloadFile(plan.fileDataUrl, plan.fileName)}>
-                        <Download className="mr-2 h-4 w-4" /> İndir
-                    </Button>
-                     <AlertDialog>
-                      <AlertDialogTrigger asChild>
-                        <Button variant="destructive" size="icon">
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      </AlertDialogTrigger>
-                      <AlertDialogContent>
-                        <AlertDialogHeader>
-                          <AlertDialogTitle>Emin misiniz?</AlertDialogTitle>
-                          <AlertDialogDescription>
-                            Bu işlem geri alınamaz. "{plan.title}" adlı planı kalıcı olarak silecektir.
-                          </AlertDialogDescription>
-                        </AlertDialogHeader>
-                        <AlertDialogFooter>
-                          <AlertDialogCancel>İptal</AlertDialogCancel>
-                          <AlertDialogAction onClick={() => handleDeletePlan(plan.id)} className="bg-destructive hover:bg-destructive/90">
-                            Sil
-                          </AlertDialogAction>
-                        </AlertDialogFooter>
-                      </AlertDialogContent>
-                    </AlertDialog>
+                <CardFooter className="p-2 border-t mt-auto">
+                    <div className='flex justify-between w-full items-center'>
+                        <div className='flex gap-2'>
+                            <Button variant="outline" size="sm" onClick={() => viewFile(plan)}>
+                                <FileText /> Görüntüle
+                            </Button>
+                            <Button size="sm" onClick={() => downloadFile(plan.fileDataUrl, plan.fileName)}>
+                                <Download /> İndir
+                            </Button>
+                        </div>
+                        <AlertDialog>
+                            <AlertDialogTrigger asChild>
+                                <Button variant="ghost" size="icon" className="text-destructive hover:bg-destructive/10 hover:text-destructive">
+                                    <Trash2 />
+                                </Button>
+                            </AlertDialogTrigger>
+                            <AlertDialogContent>
+                                <AlertDialogHeader>
+                                <AlertDialogTitle>Emin misiniz?</AlertDialogTitle>
+                                <AlertDialogDescription>
+                                    Bu işlem geri alınamaz. "{plan.title}" adlı planı kalıcı olarak silecektir.
+                                </AlertDialogDescription>
+                                </AlertDialogHeader>
+                                <AlertDialogFooter>
+                                <AlertDialogCancel>İptal</AlertDialogCancel>
+                                <AlertDialogAction onClick={() => handleDeletePlan(plan.id)} className="bg-destructive hover:bg-destructive/90">
+                                    Sil
+                                </AlertDialogAction>
+                                </AlertDialogFooter>
+                            </AlertDialogContent>
+                        </AlertDialog>
+                    </div>
                 </CardFooter>
               </Card>
             ))}
           </div>
         )}
 
-        {viewingPlan && pdfUrl && (
-          <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-            <div className="bg-white rounded-lg shadow-2xl w-full h-full max-w-4xl flex flex-col">
-                <div className="flex justify-between items-center p-4 border-b">
-                    <h2 className="text-lg font-semibold">{viewingPlan.title}</h2>
-                    <Button variant="ghost" size="icon" onClick={closeViewer}>
-                        <CloseIcon className="h-6 w-6" />
-                    </Button>
-                </div>
-                <div className="flex-1 w-full h-full">
-                    <object data={pdfUrl} type="application/pdf" width="100%" height="100%">
-                        <p>PDF görüntüleyici yüklenemedi. Tarayıcınız desteklemiyor olabilir.</p>
-                    </object>
-                </div>
-            </div>
-          </div>
-        )}
+        <PlanViewer 
+            isOpen={!!viewingPlanContent}
+            onClose={closeViewer}
+            title={viewingPlanTitle}
+            entries={viewingPlanContent || []}
+        />
+        
       </main>
     </AppLayout>
   );
 }
+
+export default function PlanlarimPage() {
+    return (
+      <AuthGuard>
+        <PlanlarimPageContent />
+      </AuthGuard>
+    );
+  }

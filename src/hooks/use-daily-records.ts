@@ -4,231 +4,293 @@
 import * as React from 'react';
 import { useToast } from './use-toast';
 import type { DailyRecord, Student, ClassInfo } from '@/lib/types';
-import { dailyRecords as initialRecords } from '@/lib/mock-data';
+import { db } from '@/lib/firebase';
+import { 
+    collection, onSnapshot, doc, getDocs, writeBatch, deleteDoc, addDoc, updateDoc, query, where, setDoc, collectionGroup
+} from 'firebase/firestore';
 
-const RECORDS_STORAGE_KEY = 'daily-records';
-const CLASSES_STORAGE_KEY = 'classes-and-students';
 
-// Type for the stored data
-type ClassWithStudents = ClassInfo & {
-    students: Student[];
-};
-
-export function useDailyRecords() {
+// This hook is for fetching records for a SPECIFIC class, used in GunlukTakipPage
+export function useDailyRecords(userId?: string, classId?: string) {
   const { toast } = useToast();
   const [records, setRecords] = React.useState<DailyRecord[]>([]);
   const [isLoading, setIsLoading] = React.useState(true);
 
   React.useEffect(() => {
+    if (!userId || !classId) {
+        setRecords([]);
+        setIsLoading(false);
+        return;
+    }
+
     setIsLoading(true);
-    try {
-      const savedRecords = localStorage.getItem(RECORDS_STORAGE_KEY);
-      if (savedRecords) {
-        setRecords(JSON.parse(savedRecords));
-      } else {
-        // Load initial mock data if nothing is in localStorage
-        setRecords(initialRecords);
-        localStorage.setItem(RECORDS_STORAGE_KEY, JSON.stringify(initialRecords));
-      }
-    } catch (error) {
-      console.error("Failed to load records from localStorage", error);
-      toast({
-        title: "Kayıtlar Yüklenemedi",
-        description: "Günlük kayıtlarınız yüklenirken bir sorun oluştu.",
-        variant: "destructive"
-      });
-      setRecords(initialRecords); // Fallback to mock data on error
-    } finally {
-      setIsLoading(false);
-    }
-  }, [toast]);
-
-  const updateLocalStorage = (updatedRecords: DailyRecord[]) => {
-    try {
-      localStorage.setItem(RECORDS_STORAGE_KEY, JSON.stringify(updatedRecords));
-      setRecords(updatedRecords);
-    } catch (error) {
-      console.error("Failed to save records to localStorage", error);
-      toast({
-        title: "Kayıtlar Kaydedilemedi",
-        description: "Değişiklikleriniz kaydedilirken bir sorun oluştu.",
-        variant: "destructive"
-      });
-    }
-  };
-
-  const getRecordsForDate = React.useCallback((classId: string, date: string): DailyRecord[] => {
-    return records.filter(record => record.classId === classId && record.date === date);
-  }, [records]);
-
-  const updateDailyRecords = React.useCallback((classId: string, date: string, newRecords: Omit<DailyRecord, 'id'>[]) => {
-      setRecords(prevRecords => {
-          const newRecordsMap = new Map(newRecords.map(r => [r.studentId, r]));
-          const otherRecords = prevRecords.filter(r => r.classId !== classId || r.date !== date);
-          const existingRecordsForDate = prevRecords.filter(r => r.classId === classId && r.date === date);
-          
-          const updatedOrKeptRecords = existingRecordsForDate.map(existingRecord => {
-              if (newRecordsMap.has(existingRecord.studentId)) {
-                  const newRecord = newRecordsMap.get(existingRecord.studentId)!;
-                  newRecordsMap.delete(existingRecord.studentId); // Remove from map so we only have brand-new records left
-                  return { ...existingRecord, status: newRecord.status, description: newRecord.description };
-              }
-              return existingRecord;
-          });
-          
-          const brandNewRecords = Array.from(newRecordsMap.values()).map(nr => ({ ...nr, id: `${nr.studentId}-${nr.date}` } as DailyRecord));
-
-          const finalRecordsForDate = [...updatedOrKeptRecords, ...brandNewRecords];
-
-          const allRecords = [...otherRecords, ...finalRecordsForDate];
-          updateLocalStorage(allRecords);
-          return allRecords;
-      });
-  }, []);
-  
-  const deleteRecordsForClass = (classId: string) => {
-    setRecords(prevRecords => {
-      const remainingRecords = prevRecords.filter(r => r.classId !== classId);
-      updateLocalStorage(remainingRecords);
-      return remainingRecords;
+    const recordsCollectionRef = collection(db, `users/${userId}/classes/${classId}/records`);
+    
+    const unsubscribe = onSnapshot(recordsCollectionRef, (snapshot) => {
+        const recordsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as DailyRecord));
+        setRecords(recordsData);
+        setIsLoading(false);
+    }, (error) => {
+        console.error("Error fetching records:", error);
+        toast({
+            title: "Kayıtlar Yüklenemedi",
+            description: "Günlük kayıtlar yüklenirken bir sorun oluştu.",
+            variant: "destructive"
+        });
+        setIsLoading(false);
     });
+
+    return () => unsubscribe();
+  }, [userId, classId, toast]);
+
+  const bulkUpdateRecords = async (userId: string, classId: string, date: string, updatedDayRecords: DailyRecord[]) => {
+    const batch = writeBatch(db);
+
+    updatedDayRecords.forEach(record => {
+        const docRef = doc(db, `users/${userId}/classes/${classId}/records`, record.id);
+        const { id, ...recordData } = record;
+        batch.set(docRef, recordData, { merge: true });
+    });
+
+    try {
+        await batch.commit();
+    } catch (error) {
+        console.error("Error bulk updating records:", error);
+        toast({
+            title: "Kayıtlar Kaydedilemedi",
+            description: "Değişiklikleriniz kaydedilirken bir sorun oluştu.",
+            variant: "destructive"
+        });
+        throw error;
+    }
   };
 
-  return { records, isLoading, getRecordsForDate, updateDailyRecords, deleteRecordsForClass };
+  return { records, isLoading, bulkUpdateRecords };
 }
 
-
-export function useClassesAndStudents() {
+// This hook is for fetching ALL records for a user across ALL classes, used in AnaSayfa
+export function useAllRecords(userId?: string) {
     const { toast } = useToast();
-    const { deleteRecordsForClass } = useDailyRecords();
-    const [classes, setClasses] = React.useState<ClassWithStudents[]>([]);
+    const [records, setRecords] = React.useState<DailyRecord[]>([]);
     const [isLoading, setIsLoading] = React.useState(true);
 
     React.useEffect(() => {
-      setIsLoading(true);
-      try {
-        const savedData = localStorage.getItem(CLASSES_STORAGE_KEY);
-        if (savedData) {
-          setClasses(JSON.parse(savedData));
-        } else {
-           const defaultClasses: ClassWithStudents[] = [
-                { id: '6A', name: '6/A', students: [
-                    { id: '6A-1', studentNumber: 101, firstName: 'Zeynep', lastName: 'Demir', classId: '6A' },
-                    { id: '6A-2', studentNumber: 102, firstName: 'Emir', lastName: 'Çelik', classId: '6A' },
-                ]},
-                { id: '7B', name: '7/B', students: [
-                     { id: '7B-1', studentNumber: 201, firstName: 'Hiranur', lastName: 'Aydın', classId: '7B' },
-                ]}
-           ];
-           setClasses(defaultClasses);
-           localStorage.setItem(CLASSES_STORAGE_KEY, JSON.stringify(defaultClasses));
+        if (!userId) {
+            setRecords([]);
+            setIsLoading(false);
+            return;
         }
-      } catch (error) {
-        console.error("Failed to load classes from localStorage", error);
-        toast({ title: "Hata", description: "Sınıf verileri yüklenemedi.", variant: 'destructive' });
-      } finally {
-        setIsLoading(false);
-      }
-    }, [toast]);
 
-    const updateStorage = (updatedClasses: ClassWithStudents[]) => {
-        try {
-            localStorage.setItem(CLASSES_STORAGE_KEY, JSON.stringify(updatedClasses));
-            setClasses(updatedClasses);
-        } catch(error) {
-             toast({ title: "Hata", description: "Değişiklikler kaydedilemedi.", variant: 'destructive' });
-        }
-    }
+        setIsLoading(true);
+        const recordsQuery = query(collectionGroup(db, 'records'));
 
-    const addClass = (name: string) => {
-        if (classes.some(c => c.name.toLowerCase() === name.toLowerCase())) {
-            throw new Error(`"${name}" adında bir sınıf zaten mevcut.`);
-        }
-        const newClass: ClassWithStudents = {
-            id: new Date().toISOString(),
-            name,
-            students: []
+        const unsubscribe = onSnapshot(recordsQuery, (querySnapshot) => {
+            const recordsData: DailyRecord[] = [];
+            querySnapshot.forEach((doc) => {
+                if(doc.ref.path.startsWith(`users/${userId}/`)){
+                     recordsData.push({ id: doc.id, ...doc.data() } as DailyRecord);
+                }
+            });
+            setRecords(recordsData);
+            setIsLoading(false);
+        }, (error) => {
+            console.error("Error fetching all records:", error);
+            toast({
+                title: "Tüm Kayıtlar Yüklenemedi",
+                description: "Tüm sınıfların kayıtları yüklenirken bir sorun oluştu.",
+                variant: "destructive"
+            });
+            setIsLoading(false);
+        });
+
+        return () => unsubscribe();
+    }, [userId, toast]);
+    
+    return { records, isLoading };
+}
+
+
+export function useClassesAndStudents(userId?: string) {
+    const { toast } = useToast();
+    const [classes, setClasses] = React.useState<ClassInfo[]>([]);
+    const [isLoading, setIsLoading] = React.useState(true);
+
+    React.useEffect(() => {
+        if (!userId) {
+            setClasses([]);
+            setIsLoading(false);
+            return;
         };
-        updateStorage([...classes, newClass]);
+
+        setIsLoading(true);
+        const q = query(collection(db, `users/${userId}/classes`));
+        
+        const unsubscribe = onSnapshot(q, async (querySnapshot) => {
+            const classesData = querySnapshot.docs.map(doc => ({ id: doc.id, name: doc.data().name, students: [] }));
+
+            const unsubscribers = classesData.map((classInfo, index) => {
+                const studentsQuery = query(collection(db, `users/${userId}/classes/${classInfo.id}/students`));
+                return onSnapshot(studentsQuery, studentSnapshot => {
+                    const students = studentSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Student));
+                    
+                    setClasses(currentClasses => {
+                        const newClasses = [...currentClasses];
+                        const classIndex = newClasses.findIndex(c => c.id === classInfo.id);
+                        if(classIndex > -1){
+                            newClasses[classIndex] = {...newClasses[classIndex], students };
+                        } else {
+                            // This might happen if classes change while students are loading
+                            newClasses.push({...classInfo, students});
+                        }
+                        return newClasses;
+                    });
+                });
+            });
+
+            // Set initial classes and then let student snapshots update them
+            setClasses(classesData);
+            setIsLoading(false);
+
+            // Return a cleanup function that unsubscribes from all student listeners
+            return () => unsubscribers.forEach(unsub => unsub());
+
+        }, (error) => {
+            console.error("Failed to load classes from Firestore", error);
+            toast({ title: "Hata", description: "Sınıf verileri yüklenemedi.", variant: 'destructive' });
+            setIsLoading(false);
+        });
+
+        // The main unsubscribe function for the classes listener
+        return () => unsubscribe();
+    }, [userId, toast]);
+    
+    const addClass = async (userId: string, className: string) => {
+        const userClasses = collection(db, `users/${userId}/classes`);
+        const q = query(userClasses, where("name", "==", className));
+        const querySnapshot = await getDocs(q);
+        if (!querySnapshot.empty) {
+            throw new Error(`"${className}" adında bir sınıf zaten mevcut.`);
+        }
+        await addDoc(userClasses, { name: className });
     };
     
-    const updateClass = (classId: string, newName: string) => {
-        if (classes.some(c => c.id !== classId && c.name.toLowerCase() === newName.toLowerCase())) {
+    const updateClass = async (userId: string, classId: string, newName: string) => {
+        const userClasses = collection(db, `users/${userId}/classes`);
+        const q = query(userClasses, where("name", "==", newName));
+        const querySnapshot = await getDocs(q);
+        if (!querySnapshot.empty && querySnapshot.docs[0].id !== classId) {
              throw new Error(`"${newName}" adında bir sınıf zaten mevcut.`);
         }
-        const updatedClasses = classes.map(c => 
-            c.id === classId ? { ...c, name: newName } : c
-        );
-        updateStorage(updatedClasses);
+        const classRef = doc(db, `users/${userId}/classes`, classId);
+        await updateDoc(classRef, { name: newName });
     };
 
-    const deleteClass = (classId: string) => {
-        const updatedClasses = classes.filter(c => c.id !== classId);
-        updateStorage(updatedClasses);
-        // Also delete all associated daily records
-        deleteRecordsForClass(classId);
+    const deleteClass = async (userId: string, classId: string) => {
+        const batch = writeBatch(db);
+        const classRef = doc(db, `users/${userId}/classes`, classId);
+        
+        const studentsSnapshot = await getDocs(collection(db, `users/${userId}/classes/${classId}/students`));
+        studentsSnapshot.forEach(doc => batch.delete(doc.ref));
+
+        const recordsSnapshot = await getDocs(collection(db, `users/${userId}/classes/${classId}/records`));
+        recordsSnapshot.forEach(doc => batch.delete(doc.ref));
+        
+        batch.delete(classRef);
+        
+        await batch.commit();
     };
     
-    const addStudent = (classId: string, studentData: Omit<Student, 'id'|'classId'>) => {
-        const newStudent: Student = {
-            ...studentData,
-            id: new Date().toISOString(),
-            classId,
-        };
-        const updatedClasses = classes.map(c => {
-            if (c.id === classId) {
-                if (c.students.some(s => s.studentNumber === newStudent.studentNumber)) {
-                    throw new Error(`Bu numaraya sahip bir öğrenci zaten mevcut.`);
+    const addStudent = async (userId: string, classId: string, studentData: Omit<Student, 'id'|'classId'>) => {
+        const studentsRef = collection(db, `users/${userId}/classes/${classId}/students`);
+        const q = query(studentsRef, where("studentNumber", "==", studentData.studentNumber));
+        const querySnapshot = await getDocs(q);
+
+        if (!querySnapshot.empty) {
+            throw new Error(`Bu numaraya sahip bir öğrenci zaten mevcut.`);
+        }
+        await addDoc(studentsRef, { ...studentData, classId });
+    };
+
+    const addMultipleStudents = async (userId: string, classId: string, newStudents: Omit<Student, 'id'|'classId'>[]) => {
+         const studentsRef = collection(db, `users/${userId}/classes/${classId}/students`);
+         const existingStudentsSnapshot = await getDocs(studentsRef);
+         const existingNumbers = new Set(existingStudentsSnapshot.docs.map(doc => doc.data().studentNumber));
+
+         const batch = writeBatch(db);
+         const studentsToAdd = newStudents.filter(ns => !existingNumbers.has(ns.studentNumber));
+         
+         if (studentsToAdd.length < newStudents.length) {
+             toast({title: "Uyarı", description: "Mevcut listede olan bazı öğrenci numaraları atlandı."});
+         }
+
+         studentsToAdd.forEach(student => {
+            const studentRef = doc(collection(db, `users/${userId}/classes/${classId}/students`));
+            batch.set(studentRef, {...student, classId});
+         });
+
+         await batch.commit();
+    };
+
+    const updateStudent = async (userId: string, classId: string, updatedStudent: Student) => {
+         const studentsRef = collection(db, `users/${userId}/classes/${classId}/students`);
+         const q = query(studentsRef, where("studentNumber", "==", updatedStudent.studentNumber));
+         const querySnapshot = await getDocs(q);
+
+         if (!querySnapshot.empty && querySnapshot.docs[0].id !== updatedStudent.id) {
+            throw new Error(`Bu numaraya sahip bir öğrenci zaten mevcut.`);
+         }
+         const studentRef = doc(db, `users/${userId}/classes/${classId}/students`, updatedStudent.id);
+         const { id, ...studentData } = updatedStudent;
+         await updateDoc(studentRef, studentData);
+    };
+
+    const deleteStudent = async (userId: string, classId: string, studentId: string) => {
+        const studentRef = doc(db, `users/${userId}/classes/${classId}/students`, studentId);
+        await deleteDoc(studentRef);
+    };
+
+    const bulkAddClassesAndStudents = async (userId: string, data: { className: string, students: Omit<Student, 'id'|'classId'>[] }[]) => {
+        const batch = writeBatch(db);
+        const userClassesRef = collection(db, 'users', userId, 'classes');
+        const existingClassesSnapshot = await getDocs(userClassesRef);
+        const existingClassesMap = new Map(existingClassesSnapshot.docs.map(d => [d.data().name, d.id]));
+
+        let classesAdded = 0;
+        let studentsAdded = 0;
+        let classesSkipped = 0;
+        let studentsSkipped = 0;
+
+        for (const classData of data) {
+            let classId = existingClassesMap.get(classData.className);
+
+            if (!classId) {
+                // Class doesn't exist, create it
+                const newClassRef = doc(userClassesRef);
+                batch.set(newClassRef, { name: classData.className });
+                classId = newClassRef.id;
+                classesAdded++;
+            } else {
+                classesSkipped++;
+            }
+
+            const studentsRef = collection(db, `users/${userId}/classes/${classId}/students`);
+            const existingStudentsSnapshot = await getDocs(query(studentsRef));
+            const existingStudentNumbers = new Set(existingStudentsSnapshot.docs.map(s => s.data().studentNumber));
+
+            for (const student of classData.students) {
+                if (!existingStudentNumbers.has(student.studentNumber)) {
+                    const newStudentRef = doc(studentsRef);
+                    batch.set(newStudentRef, { ...student, classId });
+                    studentsAdded++;
+                } else {
+                    studentsSkipped++;
                 }
-                return { ...c, students: [...c.students, newStudent]};
             }
-            return c;
-        });
-        updateStorage(updatedClasses);
+        }
+
+        await batch.commit();
+        return { classesAdded, studentsAdded, classesSkipped, studentsSkipped };
     };
 
-    const addMultipleStudents = (classId: string, newStudents: Omit<Student, 'id'|'classId'>[]) => {
-         const updatedClasses = classes.map(c => {
-            if (c.id === classId) {
-                const existingNumbers = new Set(c.students.map(s => s.studentNumber));
-                const studentsToAdd = newStudents
-                    .filter(ns => !existingNumbers.has(ns.studentNumber))
-                    .map(ns => ({ ...ns, id: `${classId}-${ns.studentNumber}-${Math.random()}`, classId}));
-                
-                if (studentsToAdd.length < newStudents.length) {
-                    toast({title: "Uyarı", description: "Mevcut listede olan bazı öğrenci numaraları atlandı."});
-                }
-                
-                return { ...c, students: [...c.students, ...studentsToAdd]};
-            }
-            return c;
-        });
-        updateStorage(updatedClasses);
-    };
-
-    const updateStudent = (classId: string, updatedStudent: Student) => {
-         const updatedClasses = classes.map(c => {
-            if (c.id === classId) {
-                 if (c.students.some(s => s.studentNumber === updatedStudent.studentNumber && s.id !== updatedStudent.id)) {
-                    throw new Error(`Bu numaraya sahip bir öğrenci zaten mevcut.`);
-                }
-                const newStudents = c.students.map(s => s.id === updatedStudent.id ? updatedStudent : s);
-                return { ...c, students: newStudents };
-            }
-            return c;
-        });
-        updateStorage(updatedClasses);
-    };
-
-    const deleteStudent = (classId: string, studentId: string) => {
-        const updatedClasses = classes.map(c => {
-            if (c.id === classId) {
-                return { ...c, students: c.students.filter(s => s.id !== studentId) };
-            }
-            return c;
-        });
-        updateStorage(updatedClasses);
-    };
-
-    return { classes, isLoading, addClass, updateClass, deleteClass, addStudent, addMultipleStudents, updateStudent, deleteStudent };
+    return { classes, isLoading, addClass, updateClass, deleteClass, addStudent, addMultipleStudents, updateStudent, deleteStudent, bulkAddClassesAndStudents };
 }

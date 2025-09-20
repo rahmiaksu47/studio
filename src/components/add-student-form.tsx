@@ -41,7 +41,7 @@ export function AddStudentForm({ onAddStudent, classId, isFirstStudent = false, 
   const form = useForm<z.infer<typeof formSchema>>({
     resolver: zodResolver(dynamicFormSchema),
     defaultValues: {
-      studentNumber: '' as any, // Initialize with empty string to avoid uncontrolled input error
+      studentNumber: '' as any,
       firstName: '',
       lastName: '',
     },

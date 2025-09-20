@@ -2,7 +2,7 @@
 'use client';
 
 import * as React from 'react';
-import { Plus, Trash2, Pencil, Users, Loader2 } from 'lucide-react';
+import { Plus, Trash2, Pencil, Users, Loader2, Upload } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import AppLayout from '@/components/app-layout';
 import { Button } from '@/components/ui/button';
@@ -25,31 +25,29 @@ import {
 import { useToast } from '@/hooks/use-toast';
 import { useClassesAndStudents } from '@/hooks/use-daily-records';
 import { EditClassForm } from '@/components/edit-class-form';
+import { useAuth } from '@/hooks/use-auth';
+import AuthGuard from '@/components/auth-guard';
 
-export default function SiniflarimPage() {
+function SiniflarimPageContent() {
   const { toast } = useToast();
-  const { classes, addClass, addStudent, addMultipleStudents, updateStudent, deleteStudent, updateClass, deleteClass, isLoading } = useClassesAndStudents();
+  const { user } = useAuth();
+  const { classes, addClass, addStudent, addMultipleStudents, updateStudent, deleteStudent, updateClass, deleteClass, isLoading, bulkAddClassesAndStudents } = useClassesAndStudents(user?.uid);
   const [editingStudent, setEditingStudent] = React.useState<Student | null>(null);
   const [editingClass, setEditingClass] = React.useState<ClassInfo | null>(null);
 
   const sortedClasses = React.useMemo(() => {
-    return classes.map(c => ({
-      ...c,
-      students: [...c.students].sort((a, b) => a.studentNumber - b.studentNumber)
-    })).sort((a, b) => a.name.localeCompare(b.name));
+    return [...classes].sort((a, b) => a.name.localeCompare(b.name));
   }, [classes]);
 
-  const handleAddClass = (className: string) => {
-    try {
-        addClass(className);
-    } catch (error: any) {
-         toast({ title: 'Hata', description: error.message, variant: 'destructive'});
-    }
+  const handleAddClass = async (className: string) => {
+    if (!user?.uid) return;
+    await addClass(user.uid, className);
   };
   
-  const handleUpdateClass = (classId: string, newName: string) => {
+  const handleUpdateClass = async (classId: string, newName: string) => {
+    if (!user?.uid) return;
     try {
-        updateClass(classId, newName);
+        await updateClass(user.uid, classId, newName);
         toast({
             title: 'Başarılı!',
             description: 'Sınıf adı güncellendi.',
@@ -60,9 +58,10 @@ export default function SiniflarimPage() {
     }
   };
   
-  const handleDeleteClass = (classId: string) => {
+  const handleDeleteClass = async (classId: string) => {
+    if (!user?.uid) return;
     try {
-        deleteClass(classId);
+        await deleteClass(user.uid, classId);
         toast({
           title: 'Sınıf Silindi',
           description: 'Sınıf ve içindeki tüm öğrenciler başarıyla silindi.',
@@ -73,9 +72,10 @@ export default function SiniflarimPage() {
     }
   };
 
-  const handleAddStudent = (classId: string, studentData: Omit<Student, 'id' | 'classId'>) => {
+  const handleAddStudent = async (classId: string, studentData: Omit<Student, 'id' | 'classId'>) => {
+    if (!user?.uid) return;
     try {
-        addStudent(classId, studentData);
+        await addStudent(user.uid, classId, studentData);
          toast({
           title: 'Başarılı!',
           description: `Öğrenci "${studentData.firstName} ${studentData.lastName}" eklendi.`,
@@ -85,9 +85,10 @@ export default function SiniflarimPage() {
     }
   };
   
-  const handleBulkAddStudents = (classId: string, newStudents: Omit<Student, 'id' | 'classId'>[]) => {
+  const handleBulkAddStudents = async (classId: string, newStudents: Omit<Student, 'id' | 'classId'>[]) => {
+    if (!user?.uid) return;
     try {
-        addMultipleStudents(classId, newStudents);
+        await addMultipleStudents(user.uid, classId, newStudents);
         toast({
             title: "Öğrenciler Başarıyla Aktarıldı!",
             description: `${newStudents.length} öğrenci "${classes.find(c=>c.id === classId)?.name}" sınıfına eklendi.`
@@ -96,10 +97,24 @@ export default function SiniflarimPage() {
         toast({ title: 'Hata', description: error.message, variant: 'destructive'});
     }
   };
-
-  const handleUpdateStudent = (updatedStudent: Student) => {
+  
+  const handleBulkImport = async (data: { className: string, students: Omit<Student, 'id'|'classId'>[] }[]) => {
+    if (!user?.uid) return;
     try {
-        updateStudent(updatedStudent.classId, updatedStudent);
+        const result = await bulkAddClassesAndStudents(user.uid, data);
+        toast({
+            title: 'Toplu Aktarım Başarılı!',
+            description: `${result.classesAdded} yeni sınıf ve ${result.studentsAdded} yeni öğrenci eklendi. ${result.classesSkipped} sınıf ve ${result.studentsSkipped} öğrenci zaten mevcut olduğu için atlandı.`,
+        });
+    } catch (error: any) {
+         toast({ title: 'Hata', description: error.message, variant: 'destructive'});
+    }
+  }
+
+  const handleUpdateStudent = async (updatedStudent: Student) => {
+    if (!user?.uid) return;
+    try {
+        await updateStudent(user.uid, updatedStudent.classId, updatedStudent);
         toast({
           title: 'Başarılı!',
           description: `Öğrenci "${updatedStudent.firstName} ${updatedStudent.lastName}" güncellendi.`,
@@ -110,9 +125,10 @@ export default function SiniflarimPage() {
     }
   };
 
-  const handleStudentDelete = (classId: string, studentId: string) => {
+  const handleStudentDelete = async (classId: string, studentId: string) => {
+    if (!user?.uid) return;
     try {
-        deleteStudent(classId, studentId);
+        await deleteStudent(user.uid, classId, studentId);
         toast({
           title: 'Öğrenci Silindi',
           description: 'Öğrenci başarıyla listeden kaldırıldı.',
@@ -135,12 +151,14 @@ export default function SiniflarimPage() {
 
   return (
     <AppLayout>
-      <main className="flex-1 space-y-4 p-8 pt-6">
+      <main className="flex-1 space-y-4 p-4 md:p-8 pt-6">
         <div className="flex items-center justify-between space-y-2">
           <h2 className="text-3xl font-bold tracking-tight">Sınıflarım</h2>
-          <AddClassForm onAddClass={handleAddClass} existingClasses={classes} />
+          <div className='flex items-center gap-2'>
+            <AddClassForm onAddClass={handleAddClass} onBulkImport={handleBulkImport} existingClasses={classes} />
+          </div>
         </div>
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid gap-4 grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
           {sortedClasses.map((c) => (
             <Card key={c.id}>
               <CardHeader>
@@ -193,14 +211,14 @@ export default function SiniflarimPage() {
                 {c.students.length > 0 ? (
                   <div className="border rounded-md max-h-80 overflow-y-auto">
                     <ul className="divide-y divide-border">
-                      {c.students.map(student => (
+                      {[...c.students].sort((a, b) => a.studentNumber - b.studentNumber).map(student => (
                           <li key={student.id} className="flex items-center justify-between p-3">
                             <div className="flex items-center gap-3">
                               <span className="text-sm font-bold text-primary w-8 text-center">{student.studentNumber}</span>
                               <span className="font-medium">{student.firstName} {student.lastName}</span>
                             </div>
                             <div className="flex items-center gap-1">
-                              <Button variant="ghost" size="icon" onClick={() => setEditingStudent(student)}>
+                              <Button variant="ghost" size="icon" onClick={() => setEditingStudent({...student, classId: c.id})}>
                                 <Pencil className="h-4 w-4" />
                               </Button>
                               <AlertDialog>
@@ -262,5 +280,14 @@ export default function SiniflarimPage() {
         )}
       </main>
     </AppLayout>
+  );
+}
+
+
+export default function SiniflarimPage() {
+  return (
+    <AuthGuard>
+      <SiniflarimPageContent />
+    </AuthGuard>
   );
 }
